@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#0f172a">
+  <title>Escáner 3D · Lienzos Bolivia</title>
+  <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">3D</div>
+      <div>
+        <h1>Escáner 3D · Lienzos Bolivia</h1>
+        <p class="brand-subtitle">Captura guiada y validada para fotogrametría</p>
+      </div>
+    </div>
+    <div class="header-actions">
+      <button type="button" id="statusPill" class="status-pill status-unconfigured" title="Configurar conexión">
+        <span class="status-dot"></span>
+        <span id="statusText">Sin conectar</span>
+      </button>
+      <button type="button" id="openSettingsBtn" class="icon-btn" aria-label="Abrir ajustes" title="Ajustes">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h0a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h0a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="localModeBanner" class="banner banner-warning hidden" role="status">
+      <strong>Modo local activo:</strong> todavía no configuraste la URL de Google Apps Script. Las fotos se validarán y quedarán en cola en pantalla hasta que conectes tu puente.
+      <button type="button" id="bannerConfigBtn" class="link-btn">Configurar ahora</button>
+    </div>
+
+    <!-- Configuración del producto -->
+    <section class="card" aria-labelledby="setupTitle">
+      <div class="card-header">
+        <h2 id="setupTitle">1. Datos del producto</h2>
+        <button type="button" id="newProductBtn" class="btn btn-ghost btn-sm">Limpiar sesión</button>
+      </div>
+
+      <div class="form-group">
+        <label for="productNameInput">Nombre o código del producto</label>
+        <input type="text" id="productNameInput" placeholder="Ej: Marco A1" autocomplete="off" value="Marco A1">
+        <p class="field-hint">Carpeta en Drive: <code id="slugPreview">Escaneos_3D/Marco_A1</code></p>
+      </div>
+
+      <div class="form-group">
+        <label>Tipo de producto</label>
+        <div class="preset-grid" id="productTypeGrid" role="radiogroup" aria-label="Tipo de producto">
+          <button type="button" class="preset-card active" data-type="wall_frame" role="radio" aria-checked="true">
+            <span class="preset-title">Marco vacío / Cuadro</span>
+            <span class="preset-meta">Pared · 50 fotos</span>
+          </button>
+          <button type="button" class="preset-card" data-type="wall_cross" role="radio" aria-checked="false">
+            <span class="preset-title">Cruz de pared</span>
+            <span class="preset-meta">Pared · 40 fotos</span>
+          </button>
+          <button type="button" class="preset-card" data-type="tabletop_360" role="radio" aria-checked="false">
+            <span class="preset-title">Altar / Cruz con base</span>
+            <span class="preset-meta">360° · 56 fotos</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="frameOptionsPanel" class="frame-options">
+        <div class="grid-2">
+          <div class="form-group">
+            <label for="innerWidthInput">Ancho interno (cm)</label>
+            <input type="number" id="innerWidthInput" min="1" step="0.5" value="40" placeholder="40">
+          </div>
+          <div class="form-group">
+            <label for="innerHeightInput">Alto interno (cm)</label>
+            <input type="number" id="innerHeightInput" min="1" step="0.5" value="50" placeholder="50">
+          </div>
+        </div>
+        <div class="checkbox-stack">
+          <label class="checkbox-row">
+            <input type="checkbox" id="closeBackCheckbox" checked>
+            <span>Cerrar parte trasera con plano liso</span>
+          </label>
+          <label class="checkbox-row" id="canvasPlaneOption">
+            <input type="checkbox" id="canvasPlaneCheckbox" checked>
+            <span>Generar plano central (<code>CanvasPlane</code>) para fotos variables</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="tip-box" id="tipBox">
+        <span class="tip-label">Consejo de captura</span>
+        <p id="tipText"></p>
+      </div>
+    </section>
+
+    <!-- Guía de cobertura y captura -->
+    <section class="card" aria-labelledby="captureTitle">
+      <div class="card-header">
+        <h2 id="captureTitle">2. Guía de cobertura</h2>
+        <span id="totalProgressBadge" class="badge badge-neutral">0 / 50 fotos</span>
+      </div>
+
+      <div class="rounds-tabs" id="roundTabs" role="tablist" aria-label="Rondas de fotografía"></div>
+      <div class="active-round-desc" id="activeRoundDesc"></div>
+
+      <!-- Presupuesto ZIP 45 MB -->
+      <div class="budget-box">
+        <div class="budget-header">
+          <span>Tamaño acumulado del paquete (límite ~45 MB)</span>
+          <strong id="zipBudgetText">0.00 / 45.0 MB</strong>
+        </div>
+        <div class="progress-track">
+          <div id="zipBudgetBar" class="progress-fill budget-green" style="width: 0%;"></div>
+        </div>
+        <p id="zipBudgetWarning" class="budget-warning hidden"></p>
+      </div>
+
+      <!-- Controles de cámara nativa y galería -->
+      <div class="capture-actions">
+        <input type="file" id="cameraInput" accept="image/*" capture="environment" class="sr-only">
+        <input type="file" id="galleryInput" accept="image/*" multiple class="sr-only">
+
+        <button type="button" id="captureBtn" class="btn btn-primary btn-lg">
+          <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
+            <circle cx="12" cy="13" r="4"></circle>
+          </svg>
+          Tomar foto (cámara nativa)
+        </button>
+
+        <button type="button" id="galleryBtn" class="btn btn-secondary">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+            <circle cx="8.5" cy="8.5" r="1.5"></circle>
+            <polyline points="21 15 16 10 5 21"></polyline>
+          </svg>
+          Importar de galería
+        </button>
+      </div>
+
+      <p class="camera-note">
+        Se abre la cámara nativa del celular para obtener enfoque real y alta resolución antes de validar la foto en el navegador.
+      </p>
+
+      <!-- Estado de procesamiento -->
+      <div id="processingBox" class="processing-box hidden" role="status">
+        <div class="spinner"></div>
+        <span id="processingText">Analizando nitidez y luz...</span>
+      </div>
+
+      <!-- Diagnóstico de la última foto -->
+      <div id="diagnosticCard" class="diagnostic-card hidden" aria-live="polite">
+        <div class="diagnostic-layout">
+          <img id="diagThumb" class="diag-thumb" alt="Vista previa de la foto analizada">
+          <div class="diag-body">
+            <div class="diag-header">
+              <span id="diagStatusBadge" class="badge"></span>
+              <span id="diagMeta" class="diag-meta"></span>
+            </div>
+            <div class="metrics-row">
+              <span id="metricLaplacian" class="metric-pill"></span>
+              <span id="metricOver" class="metric-pill"></span>
+              <span id="metricUnder" class="metric-pill"></span>
+            </div>
+            <ul id="diagReasons" class="diag-reasons hidden"></ul>
+            <div id="diagActions" class="diag-actions hidden">
+              <button type="button" id="forceUploadBtn" class="btn btn-warning btn-sm">Subir de todas formas</button>
+              <button type="button" id="discardDiagBtn" class="btn btn-ghost btn-sm">Descartar y repetir</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tira de fotos subidas -->
+    <section class="card" aria-labelledby="galleryTitle">
+      <div class="card-header">
+        <h2 id="galleryTitle">3. Fotos capturadas</h2>
+        <span id="uploadedSummary" class="field-hint">Aún no hay fotos</span>
+      </div>
+      <div id="photosGrid" class="photos-grid">
+        <div class="empty-state">Las fotos aprobadas aparecerán aquí agrupadas por ronda.</div>
+      </div>
+    </section>
+
+    <!-- Finalización y empuje a Kaggle -->
+    <section class="card finalize-card">
+      <button type="button" id="finalizeBtn" class="btn btn-success btn-lg" disabled>
+        <span id="finalizeBtnText">Finalizar producto y enviar a Kaggle</span>
+      </button>
+      <p class="field-hint center-text">
+        Apps Script comprimirá la carpeta en un solo <code>.zip</code> y lo subirá a tu Dataset de Kaggle (límite ~45 MB).
+      </p>
+    </section>
+  </main>
+
+  <!-- Modal de Ajustes -->
+  <div id="settingsModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2 id="settingsTitle">Ajustes del puente y validación</h2>
+        <button type="button" id="closeSettingsBtn" class="icon-btn" aria-label="Cerrar ajustes">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label for="cfgScriptUrl">URL Web App de Google Apps Script</label>
+          <input type="url" id="cfgScriptUrl" placeholder="https://script.google.com/macros/s/.../exec">
+        </div>
+        <div class="form-group">
+          <label for="cfgApiToken">Token de seguridad (opcional)</label>
+          <input type="text" id="cfgApiToken" placeholder="Debe coincidir con API_TOKEN en Code.gs">
+        </div>
+
+        <hr class="divider">
+
+        <div class="grid-2">
+          <div class="form-group">
+            <label for="cfgMinLaplacian">Nitidez mínima (Laplaciano)</label>
+            <input type="number" id="cfgMinLaplacian" min="10" max="2000" step="5">
+          </div>
+          <div class="form-group">
+            <label for="cfgUploadMaxDim">Resolución máx. (px)</label>
+            <input type="number" id="cfgUploadMaxDim" min="800" max="3200" step="100">
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="form-group">
+            <label for="cfgMaxOver">Brillo quemado máx. (%)</label>
+            <input type="number" id="cfgMaxOver" min="1" max="50" step="1">
+          </div>
+          <div class="form-group">
+            <label for="cfgMaxUnder">Sombras negras máx. (%)</label>
+            <input type="number" id="cfgMaxUnder" min="1" max="50" step="1">
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="cfgUploadQuality">Calidad JPEG (0.40 - 0.95)</label>
+          <input type="number" id="cfgUploadQuality" min="0.4" max="0.95" step="0.02">
+        </div>
+
+        <div id="pingResult" class="ping-result hidden" role="status"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="testConnectionBtn" class="btn btn-secondary">Probar conexión</button>
+        <button type="button" id="saveSettingsBtn" class="btn btn-primary">Guardar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal de resultado de finalización -->
+  <div id="resultModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="resultTitle">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2 id="resultTitle">¡Producto enviado a Kaggle!</h2>
+        <button type="button" id="closeResultBtn" class="icon-btn" aria-label="Cerrar resultado">✕</button>
+      </div>
+      <div class="modal-body" id="resultBody"></div>
+      <div class="modal-footer">
+        <button type="button" id="startAnotherBtn" class="btn btn-primary">Nuevo producto</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="js/validator.js"></script>
+  <script src="js/uploader.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

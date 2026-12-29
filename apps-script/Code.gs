@@ -1,0 +1,399 @@
+/**
+ * Puente Google Apps Script: Web App -> Google Drive -> Kaggle Datasets API v1 (Opción B).
+ *
+ * Pasos de configuración inicial:
+ * 1. Crea un proyecto nuevo en https://script.google.com y pega este código en Code.gs.
+ * 2. Reemplaza los valores de ejemplo en setupProperties() y ejecútala UNA sola vez
+ *    (o configura las propiedades en Configuración del proyecto -> Propiedades de la secuencia de comandos).
+ * 3. Haz clic en Implementar -> Nueva implementación -> Aplicación web.
+ *    - Ejecutar como: Yo
+ *    - Quién tiene acceso: Cualquier persona
+ * 4. Copia la URL /exec generada y pégala en Ajustes dentro de la Web App móvil.
+ */
+
+var MAX_ZIP_BYTES = 45 * 1024 * 1024; // Límite aproximado de payload de Apps Script (~45 MB)
+var KAGGLE_API_BASE = 'https://www.kaggle.com/api/v1';
+
+/**
+ * Ejecuta esta función UNA vez para guardar tus credenciales de forma segura
+ * en PropertiesService (no se exponen al cliente web).
+ */
+function setupProperties() {
+  PropertiesService.getScriptProperties().setProperties({
+    KAGGLE_USERNAME: 'TU_USUARIO_DE_KAGGLE',
+    KAGGLE_KEY: 'TU_API_KEY_DE_KAGGLE',
+    ROOT_FOLDER_NAME: 'Escaneos_3D',
+    API_TOKEN: '', // Opcional: define una clave secreta para proteger el endpoint
+    KAGGLE_DATASET_PREFIX: 'escaner-3d-',
+  }, true);
+  Logger.log('Propiedades guardadas correctamente.');
+}
+
+function getConfig_() {
+  var props = PropertiesService.getScriptProperties().getProperties();
+  return {
+    kaggleUsername: String(props.KAGGLE_USERNAME || '').trim(),
+    kaggleKey: String(props.KAGGLE_KEY || '').trim(),
+    rootFolderName: String(props.ROOT_FOLDER_NAME || 'Escaneos_3D').trim() || 'Escaneos_3D',
+    apiToken: String(props.API_TOKEN || '').trim(),
+    datasetPrefix: String(props.KAGGLE_DATASET_PREFIX || 'escaner-3d-').trim(),
+  };
+}
+
+function jsonResponse_(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function doGet() {
+  return jsonResponse_({
+    ok: true,
+    service: 'Escaner-3D Bridge',
+    timestamp: new Date().toISOString(),
+  });
+}
+
+function doPost(e) {
+  try {
+    if (!e || !e.postData || !e.postData.contents) {
+      return jsonResponse_({ ok: false, error: 'Solicitud vacía.' });
+    }
+
+    var payload = JSON.parse(e.postData.contents);
+    var cfg = getConfig_();
+
+    if (cfg.apiToken && String(payload.token || '').trim() !== cfg.apiToken) {
+      return jsonResponse_({ ok: false, error: 'Token de seguridad inválido.' });
+    }
+
+    var action = String(payload.action || '').trim();
+    if (action === 'ping') {
+      return handlePing_(cfg);
+    }
+    if (action === 'upload_photo') {
+      return handleUploadPhoto_(cfg, payload);
+    }
+    if (action === 'delete_photo') {
+      return handleDeletePhoto_(payload);
+    }
+    if (action === 'finalize_product') {
+      return handleFinalizeProduct_(cfg, payload);
+    }
+
+    return jsonResponse_({ ok: false, error: 'Acción no reconocida: ' + action });
+  } catch (err) {
+    return jsonResponse_({
+      ok: false,
+      error: err && err.message ? err.message : String(err),
+    });
+  }
+}
+
+function sanitizeFolderName_(name) {
+  var cleaned = String(name || '')
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return cleaned || 'Producto_Sin_Nombre';
+}
+
+function sanitizeKaggleSlug_(prefix, productId) {
+  var raw = String(prefix || 'escaner-3d-') + String(productId || 'producto');
+  var slug = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (slug.length > 50) {
+    slug = slug.slice(0, 50).replace(/-+$/g, '');
+  }
+  return slug || 'escaner-3d-producto';
+}
+
+function getOrCreateFolder_(parent, folderName) {
+  var iter = parent.getFoldersByName(folderName);
+  if (iter.hasNext()) {
+    return iter.next();
+  }
+  return parent.createFolder(folderName);
+}
+
+function getProductFolder_(cfg, productId, createIfMissing) {
+  var root = getOrCreateFolder_(DriveApp.getRootFolder(), cfg.rootFolderName);
+  var safeName = sanitizeFolderName_(productId);
+  var iter = root.getFoldersByName(safeName);
+  if (iter.hasNext()) {
+    return iter.next();
+  }
+  if (!createIfMissing) {
+    throw new Error('No se encontró la carpeta del producto: ' + cfg.rootFolderName + '/' + safeName);
+  }
+  return root.createFolder(safeName);
+}
+
+function upsertTextFile_(folder, fileName, content, mimeType) {
+  var existing = folder.getFilesByName(fileName);
+  while (existing.hasNext()) {
+    existing.next().setTrashed(true);
+  }
+  return folder.createFile(fileName, content, mimeType || 'application/json');
+}
+
+function handlePing_(cfg) {
+  var root = getOrCreateFolder_(DriveApp.getRootFolder(), cfg.rootFolderName);
+  var kaggleConfigured = Boolean(
+    cfg.kaggleUsername &&
+    cfg.kaggleKey &&
+    cfg.kaggleUsername.indexOf('TU_USUARIO') === -1 &&
+    cfg.kaggleKey.indexOf('TU_API_KEY') === -1
+  );
+
+  return jsonResponse_({
+    ok: true,
+    service: 'Escaner-3D Bridge',
+    rootFolder: root.getName(),
+    rootFolderUrl: root.getUrl(),
+    kaggleConfigured: kaggleConfigured,
+    timestamp: new Date().toISOString(),
+  });
+}
+
+function handleUploadPhoto_(cfg, payload) {
+  var productId = sanitizeFolderName_(payload.productId);
+  var base64 = String(payload.base64 || '');
+  if (!base64) {
+    return jsonResponse_({ ok: false, error: 'Falta el contenido base64 de la foto.' });
+  }
+
+  var fileName = String(payload.fileName || ('foto_' + Date.now() + '.jpg')).replace(/[^\w.\-]/g, '_');
+  var mimeType = String(payload.mimeType || 'image/jpeg');
+  var folder = getProductFolder_(cfg, productId, true);
+
+  var bytes = Utilities.base64Decode(base64);
+  var blob = Utilities.newBlob(bytes, mimeType, fileName);
+  var file = folder.createFile(blob);
+
+  if (payload.metrics) {
+    file.setDescription(JSON.stringify({
+      roundId: payload.roundId || '',
+      metrics: payload.metrics,
+    }));
+  }
+
+  return jsonResponse_({
+    ok: true,
+    fileId: file.getId(),
+    fileName: file.getName(),
+    sizeBytes: file.getSize(),
+    folderUrl: folder.getUrl(),
+  });
+}
+
+function handleDeletePhoto_(payload) {
+  var fileId = String(payload.fileId || '').trim();
+  if (!fileId) {
+    return jsonResponse_({ ok: false, error: 'Falta fileId para eliminar.' });
+  }
+  var file = DriveApp.getFileById(fileId);
+  file.setTrashed(true);
+  return jsonResponse_({ ok: true, deletedId: fileId });
+}
+
+function isImageFile_(file) {
+  var mime = String(file.getMimeType() || '').toLowerCase();
+  var name = String(file.getName() || '').toLowerCase();
+  if (mime.indexOf('image/') === 0) return true;
+  return /\.(jpe?g|png|webp)$/i.test(name);
+}
+
+function buildKaggleAuthHeader_(cfg) {
+  var creds = cfg.kaggleUsername + ':' + cfg.kaggleKey;
+  return 'Basic ' + Utilities.base64Encode(creds);
+}
+
+function handleFinalizeProduct_(cfg, payload) {
+  if (!cfg.kaggleUsername || !cfg.kaggleKey ||
+      cfg.kaggleUsername.indexOf('TU_USUARIO') !== -1 ||
+      cfg.kaggleKey.indexOf('TU_API_KEY') !== -1) {
+    return jsonResponse_({
+      ok: false,
+      error: 'Faltan KAGGLE_USERNAME o KAGGLE_KEY en las Propiedades de Apps Script. Ejecuta setupProperties().',
+    });
+  }
+
+  var productId = sanitizeFolderName_(payload.productId);
+  var folder = getProductFolder_(cfg, productId, false);
+  var driveFolderUrl = folder.getUrl();
+
+  var metadata = payload.metadata || {};
+  metadata.productId = productId;
+  metadata.finalizedAt = new Date().toISOString();
+
+  var blobs = [];
+  var photoCount = 0;
+  var filesIter = folder.getFiles();
+  while (filesIter.hasNext()) {
+    var f = filesIter.next();
+    if (f.isTrashed()) continue;
+    if (isImageFile_(f)) {
+      blobs.push(f.getBlob());
+      photoCount++;
+    }
+  }
+
+  if (photoCount === 0) {
+    return jsonResponse_({
+      ok: false,
+      error: 'La carpeta ' + cfg.rootFolderName + '/' + productId + ' no contiene imágenes.',
+      driveFolderUrl: driveFolderUrl,
+    });
+  }
+
+  metadata.photoCount = photoCount;
+  var metaFile = upsertTextFile_(
+    folder,
+    'metadata.json',
+    JSON.stringify(metadata, null, 2),
+    'application/json'
+  );
+  blobs.push(metaFile.getBlob());
+
+  var datasetSlug = sanitizeKaggleSlug_(cfg.datasetPrefix, productId);
+  var zipFileName = datasetSlug + '.zip';
+  var zipBlob = Utilities.zip(blobs, zipFileName);
+  var zipBytes = zipBlob.getBytes();
+  var zipSizeMB = (zipBytes.length / (1024 * 1024)).toFixed(2);
+
+  if (zipBytes.length > MAX_ZIP_BYTES) {
+    return jsonResponse_({
+      ok: false,
+      error: 'El ZIP supera el límite de ~45 MB de Apps Script (' + zipSizeMB + ' MB). Reduce la resolución en Ajustes o descarga la carpeta desde Drive.',
+      driveFolderUrl: driveFolderUrl,
+      zipSizeMB: zipSizeMB,
+      photoCount: photoCount,
+    });
+  }
+
+  var authHeader = buildKaggleAuthHeader_(cfg);
+
+  // 1. Solicitar URL prefirmada de subida de blob en Kaggle API v1
+  var blobInitResp = UrlFetchApp.fetch(KAGGLE_API_BASE + '/blobs/upload', {
+    method: 'post',
+    contentType: 'application/json',
+    headers: { Authorization: authHeader },
+    payload: JSON.stringify({
+      type: 'dataset',
+      contentLength: zipBytes.length,
+      lastModifiedEpochSeconds: Math.floor(Date.now() / 1000),
+      fileName: zipFileName,
+    }),
+    muteHttpExceptions: true,
+  });
+
+  if (blobInitResp.getResponseCode() < 200 || blobInitResp.getResponseCode() >= 300) {
+    return jsonResponse_({
+      ok: false,
+      error: 'Kaggle rechazó la inicialización de subida (HTTP ' + blobInitResp.getResponseCode() + '): ' + blobInitResp.getContentText(),
+      driveFolderUrl: driveFolderUrl,
+      zipSizeMB: zipSizeMB,
+    });
+  }
+
+  var blobInitData = JSON.parse(blobInitResp.getContentText());
+  var createUrl = blobInitData.createUrl;
+  var blobToken = blobInitData.token;
+  if (!createUrl || !blobToken) {
+    return jsonResponse_({
+      ok: false,
+      error: 'Respuesta incompleta de Kaggle /blobs/upload.',
+      driveFolderUrl: driveFolderUrl,
+    });
+  }
+
+  // 2. Subir los bytes del ZIP directamente al almacenamiento prefirmado
+  var putResp = UrlFetchApp.fetch(createUrl, {
+    method: 'put',
+    contentType: 'application/octet-stream',
+    payload: zipBlob,
+    muteHttpExceptions: true,
+  });
+
+  if (putResp.getResponseCode() < 200 || putResp.getResponseCode() >= 300) {
+    return jsonResponse_({
+      ok: false,
+      error: 'Falló la carga del ZIP a Kaggle Storage (HTTP ' + putResp.getResponseCode() + ').',
+      driveFolderUrl: driveFolderUrl,
+      zipSizeMB: zipSizeMB,
+    });
+  }
+
+  // 3. Verificar si el Dataset ya existe para decidir entre nueva versión o creación
+  var viewResp = UrlFetchApp.fetch(
+    KAGGLE_API_BASE + '/datasets/view/' + encodeURIComponent(cfg.kaggleUsername) + '/' + encodeURIComponent(datasetSlug),
+    {
+      method: 'get',
+      headers: { Authorization: authHeader },
+      muteHttpExceptions: true,
+    }
+  );
+
+  var isNewDataset = viewResp.getResponseCode() !== 200;
+  var datasetResp;
+
+  if (isNewDataset) {
+    var title = 'Escaner 3D - ' + String(metadata.productName || productId).replace(/_/g, ' ');
+    if (title.length > 50) title = title.slice(0, 50).trim();
+
+    datasetResp = UrlFetchApp.fetch(KAGGLE_API_BASE + '/datasets/create/new', {
+      method: 'post',
+      contentType: 'application/json',
+      headers: { Authorization: authHeader },
+      payload: JSON.stringify({
+        title: title,
+        slug: datasetSlug,
+        ownerSlug: cfg.kaggleUsername,
+        licenseName: 'CC0-1.0',
+        isPrivate: true,
+        files: [{ token: blobToken }],
+      }),
+      muteHttpExceptions: true,
+    });
+  } else {
+    datasetResp = UrlFetchApp.fetch(
+      KAGGLE_API_BASE + '/datasets/create/version/' + encodeURIComponent(cfg.kaggleUsername) + '/' + encodeURIComponent(datasetSlug),
+      {
+        method: 'post',
+        contentType: 'application/json',
+        headers: { Authorization: authHeader },
+        payload: JSON.stringify({
+          versionNotes: 'Actualización desde Escáner 3D (' + photoCount + ' fotos, ' + metadata.finalizedAt + ')',
+          files: [{ token: blobToken }],
+          deleteOldVersions: false,
+        }),
+        muteHttpExceptions: true,
+      }
+    );
+  }
+
+  var dsCode = datasetResp.getResponseCode();
+  var dsBody = datasetResp.getContentText();
+  if (dsCode < 200 || dsCode >= 300) {
+    return jsonResponse_({
+      ok: false,
+      error: 'Error publicando el dataset en Kaggle (HTTP ' + dsCode + '): ' + dsBody,
+      driveFolderUrl: driveFolderUrl,
+      zipSizeMB: zipSizeMB,
+    });
+  }
+
+  var kaggleUrl = 'https://www.kaggle.com/datasets/' + cfg.kaggleUsername + '/' + datasetSlug;
+
+  return jsonResponse_({
+    ok: true,
+    kaggleUrl: kaggleUrl,
+    driveFolderUrl: driveFolderUrl,
+    datasetSlug: datasetSlug,
+    zipSizeMB: zipSizeMB,
+    photoCount: photoCount,
+    isNewDataset: isNewDataset,
+  });
+}
