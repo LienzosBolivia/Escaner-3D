@@ -281,10 +281,10 @@ function handleFinalizeProduct_(cfg, payload) {
     contentType: 'application/json',
     headers: { Authorization: authHeader },
     payload: JSON.stringify({
-      type: 'dataset',
+      type: 'DATASET',
+      name: zipFileName,
       contentLength: zipBytes.length,
       lastModifiedEpochSeconds: Math.floor(Date.now() / 1000),
-      fileName: zipFileName,
     }),
     muteHttpExceptions: true,
   });
@@ -299,6 +299,14 @@ function handleFinalizeProduct_(cfg, payload) {
   }
 
   var blobInitData = JSON.parse(blobInitResp.getContentText());
+  if (blobInitData && blobInitData.error) {
+    return jsonResponse_({
+      ok: false,
+      error: 'Kaggle devolvió un error en /blobs/upload: ' + blobInitData.error,
+      driveFolderUrl: driveFolderUrl,
+      zipSizeMB: zipSizeMB,
+    });
+  }
   var createUrl = blobInitData.createUrl;
   var blobToken = blobInitData.token;
   if (!createUrl || !blobToken) {
@@ -320,7 +328,7 @@ function handleFinalizeProduct_(cfg, payload) {
   if (putResp.getResponseCode() < 200 || putResp.getResponseCode() >= 300) {
     return jsonResponse_({
       ok: false,
-      error: 'Falló la carga del ZIP a Kaggle Storage (HTTP ' + putResp.getResponseCode() + ').',
+      error: 'Falló la carga del ZIP a Kaggle Storage (HTTP ' + putResp.getResponseCode() + '): ' + putResp.getContentText(),
       driveFolderUrl: driveFolderUrl,
       zipSizeMB: zipSizeMB,
     });
@@ -336,7 +344,20 @@ function handleFinalizeProduct_(cfg, payload) {
     }
   );
 
-  var isNewDataset = viewResp.getResponseCode() !== 200;
+  var datasetExists = false;
+  if (viewResp.getResponseCode() === 200) {
+    var viewBody = viewResp.getContentText();
+    try {
+      var viewData = JSON.parse(viewBody);
+      if (viewData && (viewData.id || viewData.ref) && !viewData.error) {
+        datasetExists = true;
+      }
+    } catch (parseViewErr) {
+      datasetExists = false;
+    }
+  }
+
+  var isNewDataset = !datasetExists;
   var datasetResp;
 
   if (isNewDataset) {
@@ -374,6 +395,7 @@ function handleFinalizeProduct_(cfg, payload) {
     );
   }
 
+  // 4. Validar respuesta HTTP y también el campo status/error (Kaggle devuelve HTTP 200 incluso en errores)
   var dsCode = datasetResp.getResponseCode();
   var dsBody = datasetResp.getContentText();
   if (dsCode < 200 || dsCode >= 300) {
@@ -385,7 +407,25 @@ function handleFinalizeProduct_(cfg, payload) {
     });
   }
 
-  var kaggleUrl = 'https://www.kaggle.com/datasets/' + cfg.kaggleUsername + '/' + datasetSlug;
+  var dsData = null;
+  try {
+    dsData = JSON.parse(dsBody);
+  } catch (parseDsErr) {
+    dsData = null;
+  }
+
+  if (dsData && ((dsData.status && String(dsData.status).toLowerCase() !== 'ok') || dsData.error)) {
+    return jsonResponse_({
+      ok: false,
+      error: 'Kaggle rechazó el dataset: ' + (dsData.error || dsBody),
+      driveFolderUrl: driveFolderUrl,
+      zipSizeMB: zipSizeMB,
+      kaggleResponse: dsData,
+    });
+  }
+
+  var kaggleUrl = (dsData && dsData.url) ||
+    ('https://www.kaggle.com/datasets/' + cfg.kaggleUsername + '/' + datasetSlug);
 
   return jsonResponse_({
     ok: true,
@@ -396,4 +436,41 @@ function handleFinalizeProduct_(cfg, payload) {
     photoCount: photoCount,
     isNewDataset: isNewDataset,
   });
+}
+
+/**
+ * Reenvía a Kaggle cualquier producto ya guardado en Google Drive (Escaneos_3D/<productId>)
+ * sin necesidad de volver a tomar las fotos. Muestra el JSON exacto en el Registro de ejecución.
+ */
+function reenviarProductoDesdeDrive(productId) {
+  var cfg = getConfig_();
+  var safeId = sanitizeFolderName_(productId);
+  var folder = getProductFolder_(cfg, safeId, false);
+  var existingMetadata = {};
+  var metaIter = folder.getFilesByName('metadata.json');
+  if (metaIter.hasNext()) {
+    try {
+      existingMetadata = JSON.parse(metaIter.next().getBlob().getDataAsString('UTF-8'));
+    } catch (err) {
+      existingMetadata = {};
+    }
+  }
+  if (!existingMetadata.productName) {
+    existingMetadata.productName = safeId.replace(/_/g, ' ');
+  }
+  var result = handleFinalizeProduct_(cfg, {
+    productId: safeId,
+    metadata: existingMetadata,
+  });
+  var content = result.getContent();
+  Logger.log(content);
+  return content;
+}
+
+/**
+ * Atajo para reenviar las fotos ya guardadas de Marco_A1 desde Drive a Kaggle.
+ * Selecciónala en el menú superior del editor de Apps Script y presiona "Ejecutar".
+ */
+function reenviarMarcoA1DesdeDrive() {
+  return reenviarProductoDesdeDrive('Marco_A1');
 }
