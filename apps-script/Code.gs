@@ -206,8 +206,42 @@ function isImageFile_(file) {
 }
 
 function buildKaggleAuthHeader_(cfg) {
+  if (cfg.kaggleKey.indexOf('KGAT_') === 0) {
+    return 'Bearer ' + cfg.kaggleKey;
+  }
   var creds = cfg.kaggleUsername + ':' + cfg.kaggleKey;
   return 'Basic ' + Utilities.base64Encode(creds);
+}
+
+function parseKaggleResponse_(resp) {
+  var code = resp.getResponseCode();
+  var body = resp.getContentText();
+  var json = null;
+  try {
+    json = JSON.parse(body);
+  } catch (parseErr) {
+    json = null;
+  }
+
+  var error = null;
+  if (code < 200 || code >= 300) {
+    error = 'HTTP ' + code + ': ' + body;
+  } else if (!json) {
+    error = 'Respuesta no JSON (HTTP ' + code + '): ' + body.slice(0, 300);
+  } else if (json.code && Number(json.code) >= 400) {
+    error = 'Kaggle code ' + json.code + ': ' + (json.message || json.error || body);
+  } else if (json.error) {
+    error = String(json.error);
+  } else if (json.status && String(json.status).toLowerCase() !== 'ok') {
+    error = 'status=' + json.status + ' (' + (json.message || body) + ')';
+  }
+
+  return {
+    httpCode: code,
+    rawBody: body,
+    data: json,
+    error: error,
+  };
 }
 
 function handleFinalizeProduct_(cfg, payload) {
@@ -289,31 +323,24 @@ function handleFinalizeProduct_(cfg, payload) {
     muteHttpExceptions: true,
   });
 
-  if (blobInitResp.getResponseCode() < 200 || blobInitResp.getResponseCode() >= 300) {
+  var blobInit = parseKaggleResponse_(blobInitResp);
+  if (blobInit.error) {
     return jsonResponse_({
       ok: false,
-      error: 'Kaggle rechazó la inicialización de subida (HTTP ' + blobInitResp.getResponseCode() + '): ' + blobInitResp.getContentText(),
+      error: 'Kaggle rechazó la inicialización de subida: ' + blobInit.error,
       driveFolderUrl: driveFolderUrl,
       zipSizeMB: zipSizeMB,
     });
   }
 
-  var blobInitData = JSON.parse(blobInitResp.getContentText());
-  if (blobInitData && blobInitData.error) {
-    return jsonResponse_({
-      ok: false,
-      error: 'Kaggle devolvió un error en /blobs/upload: ' + blobInitData.error,
-      driveFolderUrl: driveFolderUrl,
-      zipSizeMB: zipSizeMB,
-    });
-  }
-  var createUrl = blobInitData.createUrl;
-  var blobToken = blobInitData.token;
+  var createUrl = blobInit.data.createUrl;
+  var blobToken = blobInit.data.token;
   if (!createUrl || !blobToken) {
     return jsonResponse_({
       ok: false,
-      error: 'Respuesta incompleta de Kaggle /blobs/upload.',
+      error: 'Respuesta incompleta de Kaggle /blobs/upload: ' + blobInit.rawBody.slice(0, 300),
       driveFolderUrl: driveFolderUrl,
+      zipSizeMB: zipSizeMB,
     });
   }
 
@@ -344,18 +371,12 @@ function handleFinalizeProduct_(cfg, payload) {
     }
   );
 
-  var datasetExists = false;
-  if (viewResp.getResponseCode() === 200) {
-    var viewBody = viewResp.getContentText();
-    try {
-      var viewData = JSON.parse(viewBody);
-      if (viewData && (viewData.id || viewData.ref) && !viewData.error) {
-        datasetExists = true;
-      }
-    } catch (parseViewErr) {
-      datasetExists = false;
-    }
-  }
+  var viewParsed = parseKaggleResponse_(viewResp);
+  var datasetExists = Boolean(
+    !viewParsed.error &&
+    viewParsed.data &&
+    (viewParsed.data.id || viewParsed.data.ref)
+  );
 
   var isNewDataset = !datasetExists;
   var datasetResp;
@@ -395,41 +416,46 @@ function handleFinalizeProduct_(cfg, payload) {
     );
   }
 
-  // 4. Validar respuesta HTTP y también el campo status/error (Kaggle devuelve HTTP 200 incluso en errores)
-  var dsCode = datasetResp.getResponseCode();
-  var dsBody = datasetResp.getContentText();
-  if (dsCode < 200 || dsCode >= 300) {
+  // 4. Validar respuesta completa (Kaggle devuelve HTTP 200 incluso en errores con code/message/status)
+  var dsParsed = parseKaggleResponse_(datasetResp);
+  Logger.log('Kaggle dataset response (HTTP ' + dsParsed.httpCode + '): ' + dsParsed.rawBody);
+
+  if (dsParsed.error) {
     return jsonResponse_({
       ok: false,
-      error: 'Error publicando el dataset en Kaggle (HTTP ' + dsCode + '): ' + dsBody,
+      error: 'Kaggle rechazó el dataset: ' + dsParsed.error,
       driveFolderUrl: driveFolderUrl,
       zipSizeMB: zipSizeMB,
+      kaggleRawResponse: dsParsed.rawBody.slice(0, 500),
     });
   }
 
-  var dsData = null;
-  try {
-    dsData = JSON.parse(dsBody);
-  } catch (parseDsErr) {
-    dsData = null;
-  }
-
-  if (dsData && ((dsData.status && String(dsData.status).toLowerCase() !== 'ok') || dsData.error)) {
+  var confirmed = Boolean(
+    dsParsed.data &&
+    (
+      dsParsed.data.url ||
+      dsParsed.data.ref ||
+      String(dsParsed.data.status || '').toLowerCase() === 'ok'
+    )
+  );
+  if (!confirmed) {
     return jsonResponse_({
       ok: false,
-      error: 'Kaggle rechazó el dataset: ' + (dsData.error || dsBody),
+      error: 'Kaggle no confirmó la creación del dataset.',
       driveFolderUrl: driveFolderUrl,
       zipSizeMB: zipSizeMB,
-      kaggleResponse: dsData,
+      kaggleRawResponse: dsParsed.rawBody.slice(0, 500),
     });
   }
 
-  var kaggleUrl = (dsData && dsData.url) ||
+  var kaggleUrl = dsParsed.data.url ||
     ('https://www.kaggle.com/datasets/' + cfg.kaggleUsername + '/' + datasetSlug);
 
   return jsonResponse_({
     ok: true,
     kaggleUrl: kaggleUrl,
+    kaggleRef: dsParsed.data.ref || '',
+    kaggleStatus: dsParsed.data.status || '',
     driveFolderUrl: driveFolderUrl,
     datasetSlug: datasetSlug,
     zipSizeMB: zipSizeMB,
