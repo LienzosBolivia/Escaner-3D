@@ -15,6 +15,7 @@ Flujo:
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -29,9 +30,9 @@ def log(msg: str) -> None:
     print(f"[escaner-3d] {msg}", flush=True)
 
 
-def run_cmd(cmd: List[str]) -> None:
+def run_cmd(cmd: List[str], env: Optional[Dict[str, str]] = None) -> None:
     log("Ejecutando: " + " ".join(cmd))
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, env=env)
 
 
 def find_metadata_file(root: Path) -> Optional[Path]:
@@ -119,6 +120,12 @@ def generate_masks(images_dir: Path, masks_dir: Path, model_name: str = "u2net")
             rgba = remove(img.convert("RGBA"), session=session)
             alpha = np.array(rgba)[:, :, 3]
             binary_mask = (alpha > 127).astype(np.uint8) * 255
+            if binary_mask.mean() < 255 * 0.03:
+                log(
+                    f"Advertencia: máscara casi vacía para {img_path.name} "
+                    f"(<3% primer plano); usando máscara blanca completa."
+                )
+                binary_mask = np.full_like(binary_mask, 255)
             Image.fromarray(binary_mask, mode="L").save(mask_path)
 
         if idx % 10 == 0 or idx == len(image_files):
@@ -127,8 +134,83 @@ def generate_masks(images_dir: Path, masks_dir: Path, model_name: str = "u2net")
     return masks_dir
 
 
+def mesh_point_cloud(fused_ply: Path, meshed_ply: Path) -> Path:
+    """Reconstruye una malla Poisson a partir de la nube de puntos densa fused.ply."""
+    headless_env = os.environ.copy()
+    headless_env.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+    # 1. Intentar pycolmap.poisson_meshing si está disponible
+    try:
+        import pycolmap
+
+        if hasattr(pycolmap, "poisson_meshing"):
+            log("Generando malla con pycolmap.poisson_meshing...")
+            used_options = False
+            if hasattr(pycolmap, "PoissonMeshingOptions"):
+                try:
+                    opts = pycolmap.PoissonMeshingOptions(trim=7)
+                    pycolmap.poisson_meshing(str(fused_ply), str(meshed_ply), opts)
+                    used_options = True
+                except (TypeError, AttributeError):
+                    pass
+            if not used_options:
+                pycolmap.poisson_meshing(str(fused_ply), str(meshed_ply))
+            if meshed_ply.exists() and meshed_ply.stat().st_size > 0:
+                return meshed_ply
+    except Exception as exc:
+        log(f"Aviso: pycolmap.poisson_meshing no disponible o falló ({exc}). Probando alternativa...")
+
+    # 2. Fallback: CLI de COLMAP si está instalado
+    if shutil.which("colmap"):
+        try:
+            log("Generando malla con CLI 'colmap poisson_mesher'...")
+            run_cmd(
+                [
+                    "colmap", "poisson_mesher",
+                    "--input_path", str(fused_ply),
+                    "--output_path", str(meshed_ply),
+                    "--PoissonMeshing.trim", "7",
+                ],
+                env=headless_env,
+            )
+            if meshed_ply.exists() and meshed_ply.stat().st_size > 0:
+                return meshed_ply
+        except Exception as exc:
+            log(f"Aviso: 'colmap poisson_mesher' falló ({exc}). Probando Open3D...")
+
+    # 3. Fallback: Open3D Poisson surface reconstruction
+    log("Generando malla con Open3D Poisson reconstruction...")
+    import numpy as np
+    import open3d as o3d
+
+    pcd = o3d.io.read_point_cloud(str(fused_ply))
+    if len(pcd.points) == 0:
+        raise RuntimeError(f"La nube de puntos {fused_ply} está vacía.")
+
+    if not pcd.has_normals():
+        pcd.estimate_normals(
+            search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=0.1, max_nn=30)
+        )
+        pcd.orient_normals_consistent_tangent_plane(30)
+
+    mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(pcd, depth=9)
+    densities_arr = np.asarray(densities)
+    if len(densities_arr) > 0:
+        threshold = np.quantile(densities_arr, 0.05)
+        mesh.remove_vertices_by_mask(densities_arr < threshold)
+
+    mesh.remove_degenerate_triangles()
+    mesh.remove_unreferenced_vertices()
+    o3d.io.write_triangle_mesh(str(meshed_ply), mesh)
+
+    if not meshed_ply.exists() or meshed_ply.stat().st_size == 0:
+        raise RuntimeError("No se pudo generar la malla Poisson con ningún backend disponible.")
+
+    return meshed_ply
+
+
 def run_colmap_pipeline(images_dir: Path, masks_dir: Optional[Path], colmap_dir: Path) -> Path:
-    """Ejecuta reconstrucción 3D completa en COLMAP y devuelve la ruta del .ply final."""
+    """Ejecuta reconstrucción 3D completa usando pycolmap-cuda12 (preferido) o CLI COLMAP."""
     colmap_dir.mkdir(parents=True, exist_ok=True)
     database_path = colmap_dir / "database.db"
     sparse_dir = colmap_dir / "sparse"
@@ -136,28 +218,109 @@ def run_colmap_pipeline(images_dir: Path, masks_dir: Optional[Path], colmap_dir:
     sparse_dir.mkdir(exist_ok=True)
     dense_dir.mkdir(exist_ok=True)
 
+    # Limpiar base de datos previa si se re-ejecuta el pipeline
+    if database_path.exists():
+        database_path.unlink()
+
+    fused_ply = dense_dir / "fused.ply"
+    meshed_ply = dense_dir / "meshed_poisson.ply"
+
+    # Ruta preferida: pycolmap-cuda12 (incluye PatchMatch Stereo con CUDA sin compilar COLMAP)
+    pycolmap = None
+    try:
+        import pycolmap as _pycolmap
+
+        pycolmap = _pycolmap
+    except ImportError:
+        pycolmap = None
+
+    if pycolmap is not None and hasattr(pycolmap, "patch_match_stereo"):
+        log(
+            f"Usando pycolmap ({getattr(pycolmap, '__version__', 'sin versión')}) "
+            "con soporte CUDA para reconstrucción densa."
+        )
+        reader_options = pycolmap.ImageReaderOptions()
+        if masks_dir and masks_dir.exists():
+            reader_options.mask_path = str(masks_dir)
+
+        log("Extrayendo características SIFT...")
+        pycolmap.extract_features(
+            str(database_path),
+            str(images_dir),
+            camera_mode=pycolmap.CameraMode.SINGLE,
+            camera_model="SIMPLE_RADIAL",
+            reader_options=reader_options,
+        )
+
+        log("Emparejando vistas (exhaustive matching)...")
+        pycolmap.match_exhaustive(str(database_path))
+
+        log("Ejecutando mapeo incremental (SfM)...")
+        maps = pycolmap.incremental_mapping(
+            str(database_path),
+            str(images_dir),
+            str(sparse_dir),
+        )
+        if not maps:
+            raise RuntimeError("pycolmap no generó ninguna reconstrucción dispersa (sparse).")
+
+        best_map = max(maps.values(), key=lambda rec: rec.num_reg_images())
+        log(f"Mejor modelo disperso seleccionado: {best_map.num_reg_images()} imágenes registradas.")
+        best_sparse_dir = sparse_dir / "best"
+        best_sparse_dir.mkdir(parents=True, exist_ok=True)
+        best_map.write(str(best_sparse_dir))
+
+        log("Rectificando imágenes (undistort)...")
+        pycolmap.undistort_images(str(dense_dir), str(best_sparse_dir), str(images_dir))
+
+        log("Ejecutando densificación PatchMatch Stereo (CUDA)...")
+        pycolmap.patch_match_stereo(str(dense_dir))
+
+        log("Fusionando nube de puntos densa...")
+        pycolmap.stereo_fusion(str(fused_ply), str(dense_dir))
+
+        return mesh_point_cloud(fused_ply, meshed_ply)
+
+    if pycolmap is not None:
+        log("Aviso: pycolmap está instalado pero SIN soporte CUDA (falta patch_match_stereo). Probando CLI COLMAP...")
+
+    if not shutil.which("colmap"):
+        raise RuntimeError(
+            "No se encontró pycolmap-cuda12 con CUDA ni el binario 'colmap'. "
+            "En Kaggle, habilita la GPU (T4/P100) e instala: pip install pycolmap-cuda12"
+        )
+
+    headless_env = os.environ.copy()
+    headless_env.setdefault("QT_QPA_PLATFORM", "offscreen")
+
     feat_cmd = [
         "colmap", "feature_extractor",
         "--database_path", str(database_path),
         "--image_path", str(images_dir),
         "--ImageReader.single_camera", "1",
-        "--ImageReader.camera_model", "OPENCV",
+        "--ImageReader.camera_model", "SIMPLE_RADIAL",
     ]
     if masks_dir and masks_dir.exists():
         feat_cmd.extend(["--ImageReader.mask_path", str(masks_dir)])
-    run_cmd(feat_cmd)
+    run_cmd(feat_cmd, env=headless_env)
 
-    run_cmd([
-        "colmap", "exhaustive_matcher",
-        "--database_path", str(database_path),
-    ])
+    run_cmd(
+        [
+            "colmap", "exhaustive_matcher",
+            "--database_path", str(database_path),
+        ],
+        env=headless_env,
+    )
 
-    run_cmd([
-        "colmap", "mapper",
-        "--database_path", str(database_path),
-        "--image_path", str(images_dir),
-        "--output_path", str(sparse_dir),
-    ])
+    run_cmd(
+        [
+            "colmap", "mapper",
+            "--database_path", str(database_path),
+            "--image_path", str(images_dir),
+            "--output_path", str(sparse_dir),
+        ],
+        env=headless_env,
+    )
 
     model_dir = sparse_dir / "0"
     if not model_dir.exists():
@@ -166,42 +329,46 @@ def run_colmap_pipeline(images_dir: Path, masks_dir: Optional[Path], colmap_dir:
             raise RuntimeError("COLMAP no generó ninguna reconstrucción dispersa (sparse).")
         model_dir = subdirs[0]
 
-    run_cmd([
-        "colmap", "image_undistorter",
-        "--image_path", str(images_dir),
-        "--input_path", str(model_dir),
-        "--output_path", str(dense_dir),
-        "--output_type", "COLMAP",
-    ])
+    run_cmd(
+        [
+            "colmap", "image_undistorter",
+            "--image_path", str(images_dir),
+            "--input_path", str(model_dir),
+            "--output_path", str(dense_dir),
+            "--output_type", "COLMAP",
+        ],
+        env=headless_env,
+    )
 
-    run_cmd([
-        "colmap", "patch_match_stereo",
-        "--workspace_path", str(dense_dir),
-        "--workspace_format", "COLMAP",
-        "--PatchMatchStereo.geom_consistency", "true",
-    ])
+    try:
+        run_cmd(
+            [
+                "colmap", "patch_match_stereo",
+                "--workspace_path", str(dense_dir),
+                "--workspace_format", "COLMAP",
+                "--PatchMatchStereo.geom_consistency", "true",
+            ],
+            env=headless_env,
+        )
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(
+            "COLMAP CLI falló en 'patch_match_stereo' (normalmente ocurre cuando el paquete 'colmap' "
+            "fue compilado sin CUDA). En Kaggle, activa la GPU e instala 'pycolmap-cuda12' "
+            "con: !pip install -q pycolmap-cuda12"
+        ) from exc
 
-    fused_ply = dense_dir / "fused.ply"
-    run_cmd([
-        "colmap", "stereo_fusion",
-        "--workspace_path", str(dense_dir),
-        "--workspace_format", "COLMAP",
-        "--input_type", "geometric",
-        "--output_path", str(fused_ply),
-    ])
+    run_cmd(
+        [
+            "colmap", "stereo_fusion",
+            "--workspace_path", str(dense_dir),
+            "--workspace_format", "COLMAP",
+            "--input_type", "geometric",
+            "--output_path", str(fused_ply),
+        ],
+        env=headless_env,
+    )
 
-    meshed_ply = dense_dir / "meshed_poisson.ply"
-    run_cmd([
-        "colmap", "poisson_mesher",
-        "--input_path", str(fused_ply),
-        "--output_path", str(meshed_ply),
-        "--PoissonMeshing.trim", "7",
-    ])
-
-    if not meshed_ply.exists():
-        raise RuntimeError("COLMAP poisson_mesher no generó la malla esperada.")
-
-    return meshed_ply
+    return mesh_point_cloud(fused_ply, meshed_ply)
 
 
 def simplify_mesh(mesh, max_faces: int):
