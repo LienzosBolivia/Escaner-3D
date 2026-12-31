@@ -4,9 +4,10 @@ Pipeline de fotogrametría para Kaggle (Lienzos Bolivia · Escáner 3D).
 
 Flujo:
 1. Prepara las imágenes y metadata.json desde el Dataset de Kaggle (descomprime .zip si existe).
-2. Genera máscaras binarias con rembg (recorta el fondo y el hueco central de los marcos vacíos).
-3. Ejecuta COLMAP (SfM con máscaras + densificación PatchMatch + fusión + Poisson mesher).
-4. Limpia/simplifica la malla, escala a metros y exporta .glb.
+2. Ejecuta COLMAP (SfM con escena completa por defecto para alinear todas las vistas + densificación PatchMatch).
+3. Genera máscaras binarias con rembg sobre las imágenes rectificadas y las aplica en StereoFusion
+   (recorta el fondo y el hueco central de los marcos vacíos; opcional --mask-sfm para plato giratorio).
+4. Reconstruye la malla (Poisson mesher), limpia/simplifica, escala a metros y exporta .glb.
    - Si es un marco vacío (`wall_frame`) y `addCanvasPlane` es true, añade una malla
      rectangular `CanvasPlane` con UV [0, 1] x [0, 1] en las medidas internas exactas.
    - Si es producto de pared (`wall_frame`/`wall_cross`) y `closeBack` es true, añade
@@ -95,7 +96,12 @@ def prepare_dataset(input_dir: Path, work_dir: Path) -> Tuple[Path, Dict]:
     return images_dir, metadata
 
 
-def generate_masks(images_dir: Path, masks_dir: Path, model_name: str = "u2net") -> Path:
+def generate_masks(
+    images_dir: Path,
+    masks_dir: Path,
+    model_name: str = "u2net",
+    overwrite: bool = False,
+) -> Path:
     """Genera máscaras binarias (blanco=objeto, negro=fondo) compatibles con COLMAP."""
     from PIL import Image
     import numpy as np
@@ -113,7 +119,7 @@ def generate_masks(images_dir: Path, masks_dir: Path, model_name: str = "u2net")
     for idx, img_path in enumerate(image_files, start=1):
         # COLMAP espera <image_name>.png para cada imagen (ej. frente_001.jpg.png)
         mask_path = masks_dir / f"{img_path.name}.png"
-        if mask_path.exists():
+        if mask_path.exists() and not overwrite:
             continue
 
         with Image.open(img_path) as img:
@@ -209,7 +215,13 @@ def mesh_point_cloud(fused_ply: Path, meshed_ply: Path) -> Path:
     return meshed_ply
 
 
-def run_colmap_pipeline(images_dir: Path, masks_dir: Optional[Path], colmap_dir: Path) -> Path:
+def run_colmap_pipeline(
+    images_dir: Path,
+    colmap_dir: Path,
+    sfm_masks_dir: Optional[Path] = None,
+    rembg_model: Optional[str] = "u2net",
+    apply_dense_masks: bool = True,
+) -> Path:
     """Ejecuta reconstrucción 3D completa usando pycolmap-cuda12 (preferido) o CLI COLMAP."""
     colmap_dir.mkdir(parents=True, exist_ok=True)
     database_path = colmap_dir / "database.db"
@@ -241,14 +253,14 @@ def run_colmap_pipeline(images_dir: Path, masks_dir: Optional[Path], colmap_dir:
         )
         reader_options = pycolmap.ImageReaderOptions()
         reader_options.camera_model = "SIMPLE_RADIAL"
-        if masks_dir and masks_dir.exists():
-            reader_options.mask_path = str(masks_dir)
+        if sfm_masks_dir and sfm_masks_dir.exists():
+            reader_options.mask_path = str(sfm_masks_dir)
 
         log("Extrayendo características SIFT...")
         pycolmap.extract_features(
             str(database_path),
             str(images_dir),
-            camera_mode=pycolmap.CameraMode.SINGLE,
+            camera_mode=pycolmap.CameraMode.AUTO,
             reader_options=reader_options,
         )
 
@@ -276,8 +288,57 @@ def run_colmap_pipeline(images_dir: Path, masks_dir: Optional[Path], colmap_dir:
         log("Ejecutando densificación PatchMatch Stereo (CUDA)...")
         pycolmap.patch_match_stereo(str(dense_dir))
 
+        dense_masks_dir: Optional[Path] = None
+        if apply_dense_masks and rembg_model:
+            log("Generando máscaras rembg sobre imágenes rectificadas para StereoFusion...")
+            dense_masks_dir = generate_masks(
+                dense_dir / "images",
+                dense_dir / "masks",
+                model_name=rembg_model,
+                overwrite=True,
+            )
+
+        fusion_options = pycolmap.StereoFusionOptions()
+        if dense_masks_dir and dense_masks_dir.exists():
+            fusion_options.mask_path = str(dense_masks_dir)
+
+        if fused_ply.exists():
+            fused_ply.unlink()
+
         log("Fusionando nube de puntos densa...")
-        pycolmap.stereo_fusion(str(fused_ply), str(dense_dir))
+        fused_rec = pycolmap.stereo_fusion(
+            str(fused_ply),
+            str(dense_dir),
+            options=fusion_options,
+            output_type="ply",
+        )
+        num_fused = (
+            fused_rec.num_points3D()
+            if fused_rec is not None and hasattr(fused_rec, "num_points3D")
+            else 0
+        )
+        log(f"Puntos 3D fusionados: {num_fused}")
+
+        if dense_masks_dir and (
+            not fused_ply.exists() or fused_ply.stat().st_size == 0 or num_fused < 1000
+        ):
+            log(
+                f"Advertencia: la fusión con máscaras generó muy pocos puntos ({num_fused}). "
+                "Reintentando StereoFusion sin máscaras..."
+            )
+            if fused_ply.exists():
+                fused_ply.unlink()
+            fused_rec = pycolmap.stereo_fusion(
+                str(fused_ply),
+                str(dense_dir),
+                output_type="ply",
+            )
+            num_fused = (
+                fused_rec.num_points3D()
+                if fused_rec is not None and hasattr(fused_rec, "num_points3D")
+                else 0
+            )
+            log(f"Puntos 3D fusionados (sin máscaras): {num_fused}")
 
         return mesh_point_cloud(fused_ply, meshed_ply)
 
@@ -297,11 +358,10 @@ def run_colmap_pipeline(images_dir: Path, masks_dir: Optional[Path], colmap_dir:
         "colmap", "feature_extractor",
         "--database_path", str(database_path),
         "--image_path", str(images_dir),
-        "--ImageReader.single_camera", "1",
         "--ImageReader.camera_model", "SIMPLE_RADIAL",
     ]
-    if masks_dir and masks_dir.exists():
-        feat_cmd.extend(["--ImageReader.mask_path", str(masks_dir)])
+    if sfm_masks_dir and sfm_masks_dir.exists():
+        feat_cmd.extend(["--ImageReader.mask_path", str(sfm_masks_dir)])
     run_cmd(feat_cmd, env=headless_env)
 
     run_cmd(
@@ -357,16 +417,30 @@ def run_colmap_pipeline(images_dir: Path, masks_dir: Optional[Path], colmap_dir:
             "con: !pip install -q pycolmap-cuda12"
         ) from exc
 
-    run_cmd(
-        [
-            "colmap", "stereo_fusion",
-            "--workspace_path", str(dense_dir),
-            "--workspace_format", "COLMAP",
-            "--input_type", "geometric",
-            "--output_path", str(fused_ply),
-        ],
-        env=headless_env,
-    )
+    dense_masks_dir = None
+    if apply_dense_masks and rembg_model:
+        log("Generando máscaras rembg sobre imágenes rectificadas para StereoFusion...")
+        dense_masks_dir = generate_masks(
+            dense_dir / "images",
+            dense_dir / "masks",
+            model_name=rembg_model,
+            overwrite=True,
+        )
+
+    if fused_ply.exists():
+        fused_ply.unlink()
+
+    fusion_cmd = [
+        "colmap", "stereo_fusion",
+        "--workspace_path", str(dense_dir),
+        "--workspace_format", "COLMAP",
+        "--input_type", "geometric",
+        "--output_type", "PLY",
+        "--output_path", str(fused_ply),
+    ]
+    if dense_masks_dir and dense_masks_dir.exists():
+        fusion_cmd.extend(["--StereoFusion.mask_path", str(dense_masks_dir)])
+    run_cmd(fusion_cmd, env=headless_env)
 
     return mesh_point_cloud(fused_ply, meshed_ply)
 
@@ -561,6 +635,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-faces", type=int, default=40000, help="Límite máximo de triángulos del .glb")
     parser.add_argument("--rembg-model", type=str, default="u2net", help="Modelo de rembg para recorte de fondo")
     parser.add_argument("--skip-rembg", action="store_true", help="Omitir generación de máscaras con rembg")
+    parser.add_argument(
+        "--mask-sfm",
+        action="store_true",
+        help="Aplicar máscaras rembg también antes de SfM (útil solo si el objeto gira sobre plato giratorio)",
+    )
     parser.add_argument("--skip-colmap", action="store_true", help="Omitir COLMAP y usar una malla .ply existente en --mesh-path")
     parser.add_argument("--mesh-path", type=Path, default=None, help="Ruta a una malla .ply/.obj si se usa --skip-colmap")
     return parser.parse_args()
@@ -579,10 +658,16 @@ def main() -> int:
             raise FileNotFoundError("Con --skip-colmap debes indicar una ruta válida en --mesh-path.")
         mesh_path = args.mesh_path
     else:
-        masks_dir: Optional[Path] = None
-        if not args.skip_rembg:
-            masks_dir = generate_masks(images_dir, args.work_dir / "masks", model_name=args.rembg_model)
-        mesh_path = run_colmap_pipeline(images_dir, masks_dir, args.work_dir / "colmap")
+        sfm_masks_dir: Optional[Path] = None
+        if args.mask_sfm and not args.skip_rembg:
+            sfm_masks_dir = generate_masks(images_dir, args.work_dir / "masks", model_name=args.rembg_model)
+        mesh_path = run_colmap_pipeline(
+            images_dir,
+            args.work_dir / "colmap",
+            sfm_masks_dir=sfm_masks_dir,
+            rembg_model=None if args.skip_rembg else args.rembg_model,
+            apply_dense_masks=not args.skip_rembg,
+        )
 
     output_glb = args.output_dir / f"{product_id}.glb"
     stats = postprocess_and_export_glb(
