@@ -240,6 +240,7 @@ def run_colmap_pipeline(images_dir: Path, masks_dir: Optional[Path], colmap_dir:
             "con soporte CUDA para reconstrucción densa."
         )
         reader_options = pycolmap.ImageReaderOptions()
+        reader_options.camera_model = "SIMPLE_RADIAL"
         if masks_dir and masks_dir.exists():
             reader_options.mask_path = str(masks_dir)
 
@@ -248,7 +249,6 @@ def run_colmap_pipeline(images_dir: Path, masks_dir: Optional[Path], colmap_dir:
             str(database_path),
             str(images_dir),
             camera_mode=pycolmap.CameraMode.SINGLE,
-            camera_model="SIMPLE_RADIAL",
             reader_options=reader_options,
         )
 
