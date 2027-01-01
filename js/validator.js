@@ -16,8 +16,8 @@
     maxOverexposedRatio: 0.15,
     maxUnderexposedRatio: 0.15,
     analysisMaxDim: 800,
-    uploadMaxDim: 1600,
-    uploadQuality: 0.82,
+    uploadMaxDim: 2048,
+    uploadQuality: 0.85,
     overexposedLevel: 245,
     underexposedLevel: 15,
   });
@@ -261,9 +261,147 @@
     }
   }
 
+  /**
+   * Calcula el movimiento óptico medio (0..255) entre el fotograma actual y el anterior.
+   */
+  function computeFrameMotion(rgbaData, prevLuma, width, height) {
+    if (!rgbaData || !Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1) {
+      throw new Error('Se requiere una imagen RGBA válida para medir movimiento.');
+    }
+    const totalPixels = width * height;
+    const expectedLength = totalPixels * 4;
+    if (rgbaData.length < expectedLength) {
+      throw new Error(
+        'El tamaño del buffer RGBA (' + rgbaData.length + ') es menor al esperado (' + expectedLength + ').'
+      );
+    }
+
+    const currLuma = new Float32Array(totalPixels);
+    const hasPrev = prevLuma && prevLuma.length === totalPixels;
+    let diffSum = 0;
+
+    for (let i = 0, p = 0; i < totalPixels; i++, p += 4) {
+      const lum = 0.299 * rgbaData[p] + 0.587 * rgbaData[p + 1] + 0.114 * rgbaData[p + 2];
+      currLuma[i] = lum;
+      if (hasPrev) {
+        diffSum += Math.abs(lum - prevLuma[i]);
+      }
+    }
+
+    return {
+      meanDiff: hasPrev ? Number((diffSum / totalPixels).toFixed(3)) : null,
+      luma: currLuma,
+    };
+  }
+
+  /**
+   * Convierte beta/gamma de DeviceOrientationEvent al ángulo de inclinación de la cámara
+   * respecto a la vertical (0° = mirando recto hacia abajo, 45° = oblicuo, 90° = perfil).
+   */
+  function computeTiltFromOrientation(beta, gamma) {
+    if (beta == null || gamma == null || !Number.isFinite(beta) || !Number.isFinite(gamma)) {
+      return null;
+    }
+    const betaRad = (beta * Math.PI) / 180;
+    const gammaRad = (gamma * Math.PI) / 180;
+    const cosTilt = Math.min(1, Math.abs(Math.cos(betaRad) * Math.cos(gammaRad)));
+    return Number(((Math.acos(cosTilt) * 180) / Math.PI).toFixed(2));
+  }
+
+  /**
+   * Respaldo de inclinación usando accelerationIncludingGravity de DeviceMotionEvent.
+   */
+  function computeTiltFromGravity(gx, gy, gz) {
+    if (
+      gx == null || gy == null || gz == null ||
+      !Number.isFinite(gx) || !Number.isFinite(gy) || !Number.isFinite(gz)
+    ) {
+      return null;
+    }
+    const mag = Math.hypot(gx, gy, gz);
+    if (mag < 1.0) {
+      return null;
+    }
+    const cosTilt = Math.min(1, Math.abs(gz) / mag);
+    return Number(((Math.acos(cosTilt) * 180) / Math.PI).toFixed(2));
+  }
+
+  /**
+   * Evalúa si el ángulo actual está dentro del rango objetivo [minDeg, maxDeg].
+   */
+  function evaluateAngleTarget(tiltDeg, minDeg, maxDeg) {
+    if (tiltDeg == null || !Number.isFinite(tiltDeg)) {
+      return {
+        hasSensor: false,
+        inRange: true,
+        deltaDeg: 0,
+        direction: 'none',
+        label: 'Sin sensor',
+      };
+    }
+
+    if (tiltDeg >= minDeg && tiltDeg <= maxDeg) {
+      return {
+        hasSensor: true,
+        inRange: true,
+        deltaDeg: 0,
+        direction: 'ok',
+        label: 'Ángulo óptimo',
+      };
+    }
+
+    if (tiltDeg < minDeg) {
+      const delta = Number((tiltDeg - minDeg).toFixed(1));
+      return {
+        hasSensor: true,
+        inRange: false,
+        deltaDeg: delta,
+        direction: 'tilt_more',
+        label: 'Inclina más el celular',
+      };
+    }
+
+    const delta = Number((tiltDeg - maxDeg).toFixed(1));
+    return {
+      hasSensor: true,
+      inRange: false,
+      deltaDeg: delta,
+      direction: 'level_more',
+      label: 'Pon más horizontal el celular',
+    };
+  }
+
+  /**
+   * Ejecuta analyzeImageData únicamente sobre la región central (ROI) donde se encuadra la pieza.
+   */
+  function analyzeCenterRoi(rgbaData, width, height, customThresholds, roiMarginRatio) {
+    if (!rgbaData || !Number.isInteger(width) || !Number.isInteger(height) || width < 5 || height < 5) {
+      throw new Error('Se requiere una imagen RGBA válida de al menos 5x5 píxeles para analizar el centro.');
+    }
+    const margin = Number.isFinite(roiMarginRatio) ? Math.min(0.4, Math.max(0, roiMarginRatio)) : 0.14;
+    const x0 = Math.floor(width * margin);
+    const y0 = Math.floor(height * margin);
+    const roiW = Math.max(3, width - x0 * 2);
+    const roiH = Math.max(3, height - y0 * 2);
+    const roiBuf = new Uint8ClampedArray(roiW * roiH * 4);
+
+    for (let y = 0; y < roiH; y++) {
+      const srcRowStart = ((y0 + y) * width + x0) * 4;
+      const dstRowStart = y * roiW * 4;
+      roiBuf.set(rgbaData.subarray(srcRowStart, srcRowStart + roiW * 4), dstRowStart);
+    }
+
+    return analyzeImageData(roiBuf, roiW, roiH, customThresholds);
+  }
+
   return {
     DEFAULT_THRESHOLDS: DEFAULT_THRESHOLDS,
     analyzeImageData: analyzeImageData,
+    analyzeCenterRoi: analyzeCenterRoi,
+    computeFrameMotion: computeFrameMotion,
+    computeTiltFromOrientation: computeTiltFromOrientation,
+    computeTiltFromGravity: computeTiltFromGravity,
+    evaluateAngleTarget: evaluateAngleTarget,
     processImageFile: processImageFile,
   };
 });

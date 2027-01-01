@@ -21,13 +21,14 @@ Celular (Web App) ──► Validación local (<canvas>) ──► Google Apps S
 
 | Ruta | Descripción |
 | :--- | :--- |
-| `index.html`, `css/styles.css`, `js/app.js` | Web App móvil en español con captura nativa (`capture="environment"`), guía de cobertura por rondas y barra de presupuesto de 45 MB. |
-| `js/validator.js` | Motor determinista de calidad fotográfica (Varianza del Laplaciano + histograma de brillos/sombras). |
-| `js/uploader.js` | Cliente HTTP hacia Google Apps Script (`Content-Type: text/plain` para evitar preflight CORS). |
+| `index.html`, `css/styles.css`, `js/app.js` | Web App móvil en español con Escáner Guiado en Tiempo Real (`getUserMedia` + `ImageCapture`), plantillas SVG de encuadre, guía de cobertura por rondas, cola en segundo plano y barra de presupuesto de 45 MB. |
+| `js/scanner.js` | Motor de escáner en vivo: inclinómetro/giroscopio (`0°–90°`), estabilidad óptica, control de linterna y auto-disparo manos libres anti-duplicados. |
+| `js/validator.js` | Motor determinista de calidad fotográfica (Laplaciano, histograma de brillos/sombras, movimiento óptico, inclinación y ROI central). |
+| `js/uploader.js` | Cliente HTTP hacia Google Apps Script (`Content-Type: text/plain` para evitar preflight CORS) con migración automática a `2048 px` / JPEG `0.85`. |
 | `apps-script/Code.gs` | Puente que guarda fotos en Drive, genera `metadata.json`, comprime en `.zip` y publica en Kaggle Datasets API v1. |
-| `kaggle/process_scan.py` | Pipeline en Python: extracción de `.zip`, máscaras con `rembg`, reconstrucción con `COLMAP`, limpieza/decimación, `CanvasPlane` / `BackPlane` y exportación `.glb`. |
+| `kaggle/process_scan.py` | Pipeline en Python: extracción de `.zip`, `pycolmap-cuda12` (SfM escena completa + PatchMatch Stereo + máscaras `rembg` en `StereoFusion`), limpieza del plano de mesa en `fused.ply`, suavizado Taubin, alineación automática 3D (PCA + rectángulo mínimo), recorte de ventana interna en marcos vacíos, textura UV fotográfica `2048×2048` multi-vista, `CanvasPlane` / `BackPlane` doble cara y exportación `.glb`. |
 | `kaggle/escaner_3d_pipeline.ipynb` | Notebook listo para ejecutar en Kaggle con GPU. |
-| `tests/validator.test.js` | Pruebas unitarias de las validaciones de nitidez y exposición. |
+| `tests/validator.test.js` | Pruebas unitarias de nitidez, exposición, movimiento óptico, inclinación y ROI central. |
 
 ---
 
@@ -55,7 +56,7 @@ Puedes publicar el repositorio directamente en **GitHub Pages**:
 3. Abre la URL de GitHub Pages en tu celular.
 4. Toca el botón de **Ajustes** (ícono de engranaje), pega la URL `/exec` de Apps Script (y el `API_TOKEN` si configuraste uno) y pulsa **Probar conexión → Guardar**.
 
-> **Nota sobre el límite de ~45 MB:** Google Apps Script limita el tamaño del `.zip` enviado en una sola petición. La Web App redimensiona automáticamente cada foto a `1600 px` (calidad JPEG `0.82`) para que ~50 fotos pesen entre 15 y 30 MB, y muestra una barra de progreso en tiempo real. Si en algún producto necesitas subir más resolución, puedes descargar la carpeta directamente desde Google Drive (`Escaneos_3D/<producto>`).
+> **Nota sobre el límite de ~45 MB:** Google Apps Script limita el tamaño del `.zip` enviado en una sola petición. La Web App redimensiona automáticamente cada foto a `2048 px` (calidad JPEG `0.85`) para lograr máxima nitidez dentro del límite de ~45 MB, y muestra una barra de progreso en tiempo real. Si en algún producto necesitas subir más resolución, puedes descargar la carpeta directamente desde Google Drive (`Escaneos_3D/<producto>`).
 
 ---
 
@@ -120,7 +121,7 @@ gltfLoader.load('/modelos/Marco_A1.glb', (gltf) => {
 ## 6. Verificación local
 
 ```bash
-node --check js/validator.js && node --check js/uploader.js && node --check js/app.js
+node --check js/validator.js && node --check js/uploader.js && node --check js/scanner.js && node --check js/app.js
 node -e "new (require('vm').Script)(require('fs').readFileSync('apps-script/Code.gs','utf8'), {filename:'apps-script/Code.gs'}); console.log('Code.gs OK')"
 node tests/validator.test.js
 python3 -m py_compile kaggle/process_scan.py

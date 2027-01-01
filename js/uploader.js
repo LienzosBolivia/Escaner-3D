@@ -9,13 +9,14 @@
   const STORAGE_KEY = 'escaner3d_config';
 
   const DEFAULT_CONFIG = Object.freeze({
+    configVersion: 2,
     scriptUrl: '',
     apiToken: '',
     minLaplacianVariance: 100,
     maxOverexposedPct: 15,
     maxUnderexposedPct: 15,
-    uploadMaxDim: 1600,
-    uploadQuality: 0.82,
+    uploadMaxDim: 2048,
+    uploadQuality: 0.85,
   });
 
   function loadConfig() {
@@ -23,7 +24,22 @@
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return Object.assign({}, DEFAULT_CONFIG);
       const parsed = JSON.parse(raw);
-      return Object.assign({}, DEFAULT_CONFIG, parsed || {});
+      const merged = Object.assign({}, DEFAULT_CONFIG, parsed || {});
+      if (parsed && (!parsed.configVersion || Number(parsed.configVersion) < 2)) {
+        if (!parsed.uploadMaxDim || Number(parsed.uploadMaxDim) <= 1600) {
+          merged.uploadMaxDim = DEFAULT_CONFIG.uploadMaxDim;
+        }
+        if (!parsed.uploadQuality || Number(parsed.uploadQuality) <= 0.82) {
+          merged.uploadQuality = DEFAULT_CONFIG.uploadQuality;
+        }
+        merged.configVersion = 2;
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+        } catch (storageErr) {
+          // Ignorar errores de cuota al migrar
+        }
+      }
+      return merged;
     } catch (err) {
       return Object.assign({}, DEFAULT_CONFIG);
     }
